@@ -133,7 +133,7 @@ config() {
 {
   "log": { "loglevel": "warning", "access": "none" },
   "dns": {
-    "servers": ["https://dns.google/dns-query"],
+    "servers": ["https://8.8.8.8/dns-query"],
     "queryStrategy": "UseIPv4"
   },
   "inbounds": [
@@ -145,8 +145,8 @@ config() {
         "users": [{ "id": "$UUID" }],
         "decryption": "none",
         "fallbacks": [
-          { "path": "$WS_PATH", "dest": $P_WS },
-          { "path": "$XHTTP2_PATH", "dest": $P_XH2 }
+          { "path": "$WS_PATH", "dest": "127.0.0.1:$P_WS" },
+          { "path": "$XHTTP2_PATH", "dest": "127.0.0.1:$P_XH2" }
         ]
       },
       "streamSettings": {
@@ -201,7 +201,7 @@ config() {
 {
   "log": { "loglevel": "warning", "access": "none" },
   "dns": {
-    "servers": ["https://dns.google/dns-query"],
+    "servers": ["https://8.8.8.8/dns-query"],
     "queryStrategy": "UseIPv4"
   },
   "inbounds": [{
