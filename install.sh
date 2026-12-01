@@ -11,24 +11,20 @@
 #      不再每次追最新预发布版，避免上游改配置格式导致节点挂掉；
 #   2. 下载加 --retry / 超时，网络抖动自动重试；
 #   3. 生成的节点链接带 fp=chrome（TLS 指纹伪装）；
-#   4. 出站强制 IPv4（freedom domainStrategy=UseIPv4）+ DNS 走 DoH，
+#   4. 出站强制 IPv4（freedom domainStrategy=UseIPv4）+ DNS 走 DoH（8.8.8.8），
 #      避免先试 IPv6 拖慢连接；
 #   5. XHTTP packet-up 参数调优（单包上限 2MB、发包间隔 10ms），
 #      效果以真机实测为准，不保证一定更快；
-#   6. 默认多节点模式：一次安装同时生成 3 条节点（XHTTP / XHTTP 高并发 / WS），
-#      三条同时在线，靠 Xray 的 fallbacks 按路径在一个端口内分发；
-#      客户端全导入，哪条快用哪条。也可用 ADX_TRANSPORT=xhttp|ws 只装单条。
+#   6. 单节点 XHTTP：alwaysdata 的代理与 Xray 按路径分发不兼容，
+#      多节点同端口方案已实测放弃，只保留一条最稳的 XHTTP。
 #
 # 用法（SSH 登录 alwaysdata 后）：
 #   curl -fsSL https://raw.githubusercontent.com/KJGX66F/FreeAlwaysNode/main/install.sh | bash
-# 或指定参数：
-#   ADX_TRANSPORT=ws bash install.sh
 #
 # 环境变量：
 #   ADX_DIR           安装目录，默认 $HOME/xray
 #   ADX_SITE          站点域名，默认 <账号名>.alwaysdata.net
 #   ADX_XRAY_VERSION  Xray 版本，默认 v26.11.9
-#   ADX_TRANSPORT     传输方式 multi（默认，三条同时在线）或 xhttp / ws（单条）
 #
 # 注意：alwaysdata 免费版官方条款禁止代理和 24/7 常驻程序，账号可能被暂停，
 #       只适合当随时可弃的备用节点。免费账号 120 天不登录后台也会被自动暂停。
@@ -42,13 +38,7 @@ INSTALL_DIR="${ADX_DIR:-$HOME/xray}"
 ACCOUNT="$(id -un)"
 SITE="${ADX_SITE:-$ACCOUNT.alwaysdata.net}"
 XRAY_VERSION="${ADX_XRAY_VERSION:-v26.11.9}"
-TRANSPORT="${ADX_TRANSPORT:-multi}"
 XHTTP_MODE="packet-up"   # alwaysdata 的代理会打断 stream-up / stream-one，只能用 packet-up
-
-case "$TRANSPORT" in
-    xhttp|ws|multi) ;;
-    *) echo "不支持的 ADX_TRANSPORT: $TRANSPORT（只能是 multi、xhttp 或 ws）" >&2; exit 1 ;;
-esac
 
 mkdir -p "$INSTALL_DIR"
 cd "$INSTALL_DIR"
@@ -80,10 +70,6 @@ if [ ! -f secrets.env ]; then
     printf 'UUID=%s\nXHTTP_PATH=/%s\n' "$(./xray uuid)" "$(./xray uuid | tr -d -)" > secrets.env
 fi
 
-# 多节点模式需要另外两条路径（缺失才补，已有则复用，保证链接不变）
-grep -q '^XHTTP2_PATH=' secrets.env || printf 'XHTTP2_PATH=/%s\n' "$(./xray uuid | tr -d -)" >> secrets.env
-grep -q '^WS_PATH=' secrets.env || printf 'WS_PATH=/%s\n' "$(./xray uuid | tr -d -)" >> secrets.env
-
 # shellcheck disable=SC1091
 . ./secrets.env
 
@@ -91,110 +77,25 @@ grep -q '^WS_PATH=' secrets.env || printf 'WS_PATH=/%s\n' "$(./xray uuid | tr -d
 # 3. 生成 start.sh（站点以 User program 方式拉起它，它再拉起 Xray）
 # -----------------------------------------------------------------------------
 
-cat > start.sh <<START_EOF
+cat > start.sh <<'START_EOF'
 #!/bin/sh
 
 # Xray 启动脚本：由 alwaysdata 站点（User program 类型）拉起。
-# \$IP / \$PORT 由 alwaysdata 分配并通过环境变量传入；
+# $IP / $PORT 由 alwaysdata 分配并通过环境变量传入；
 # UUID / XHTTP_PATH 来自同目录的 secrets.env（由 install 脚本生成）。
-# 传输方式在生成时写死为：$TRANSPORT
 
 set -eu
 
-cd "\$(dirname "\$0")"
+cd "$(dirname "$0")"
 
-[ "\${1:-}" = "--check" ] && IP=:: PORT=1   # 校验模式占位，不监听任何端口
+[ "${1:-}" = "--check" ] && IP=:: PORT=1   # 校验模式占位，不监听任何端口
 
 . ./secrets.env
 
-: "\${UUID:?secrets.env 里缺少 UUID}"
-: "\${XHTTP_PATH:?secrets.env 里缺少 XHTTP_PATH}"
-: "\${XHTTP2_PATH:?secrets.env 里缺少 XHTTP2_PATH}"
-: "\${WS_PATH:?secrets.env 里缺少 WS_PATH}"
-: "\${IP:?IP 未设置：start.sh 只能由 alwaysdata 站点拉起}"
-: "\${PORT:?PORT 未设置：start.sh 只能由 alwaysdata 站点拉起}"
-START_EOF
-
-if [ "$TRANSPORT" = "multi" ]; then
-cat >> start.sh <<'START_EOF'
-
-# 多节点模式：主入站 XHTTP 监听 alwaysdata 分配的端口，
-# WS 与 XHTTP 高并发两个入站监听本机空闲端口，
-# 主入站按路径 fallbacks 分发过去，三条节点同时在线。
-free_port() {
-    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo $(($PORT + $1))
-}
-P_WS=$(free_port 1)
-P_XH2=$(free_port 2)
-[ "$P_XH2" = "$P_WS" ] && P_XH2=$((P_XH2 + 1))
-
-config() {
-    cat <<JSON_EOF
-{
-  "log": { "loglevel": "warning", "access": "none" },
-  "dns": {
-    "servers": ["https://8.8.8.8/dns-query"],
-    "queryStrategy": "UseIPv4"
-  },
-  "inbounds": [
-    {
-      "listen": "$IP",
-      "port": $PORT,
-      "protocol": "vless",
-      "settings": {
-        "users": [{ "id": "$UUID" }],
-        "decryption": "none",
-        "fallbacks": [
-          { "path": "$WS_PATH", "dest": "127.0.0.1:$P_WS" },
-          { "path": "$XHTTP2_PATH", "dest": "127.0.0.1:$P_XH2" }
-        ]
-      },
-      "streamSettings": {
-        "network": "xhttp",
-        "xhttpSettings": {
-          "path": "$XHTTP_PATH",
-          "mode": "auto",
-          "scMaxEachPostBytes": 2000000,
-          "scMinPostsIntervalMs": 10
-        },
-        "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
-      }
-    },
-    {
-      "listen": "127.0.0.1",
-      "port": $P_WS,
-      "protocol": "vless",
-      "settings": { "users": [{ "id": "$UUID" }], "decryption": "none" },
-      "streamSettings": {
-        "network": "ws",
-        "wsSettings": { "path": "$WS_PATH" },
-        "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
-      }
-    },
-    {
-      "listen": "127.0.0.1",
-      "port": $P_XH2,
-      "protocol": "vless",
-      "settings": { "users": [{ "id": "$UUID" }], "decryption": "none" },
-      "streamSettings": {
-        "network": "xhttp",
-        "xhttpSettings": {
-          "path": "$XHTTP2_PATH",
-          "mode": "auto",
-          "scMaxEachPostBytes": 4000000,
-          "scMinPostsIntervalMs": 0
-        },
-        "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
-      }
-    }
-  ],
-  "outbounds": [{ "protocol": "freedom", "settings": { "domainStrategy": "UseIPv4" } }]
-}
-JSON_EOF
-}
-START_EOF
-else
-cat >> start.sh <<'START_EOF'
+: "${UUID:?secrets.env 里缺少 UUID}"
+: "${XHTTP_PATH:?secrets.env 里缺少 XHTTP_PATH}"
+: "${IP:?IP 未设置：start.sh 只能由 alwaysdata 站点拉起}"
+: "${PORT:?PORT 未设置：start.sh 只能由 alwaysdata 站点拉起}"
 
 config() {
     cat <<JSON_EOF
@@ -210,11 +111,6 @@ config() {
     "protocol": "vless",
     "settings": { "users": [{ "id": "$UUID" }], "decryption": "none" },
     "streamSettings": {
-START_EOF
-fi
-
-if [ "$TRANSPORT" = "xhttp" ]; then
-cat >> start.sh <<'START_EOF'
       "network": "xhttp",
       "xhttpSettings": {
         "path": "$XHTTP_PATH",
@@ -223,27 +119,12 @@ cat >> start.sh <<'START_EOF'
         "scMinPostsIntervalMs": 10
       },
       "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
-START_EOF
-elif [ "$TRANSPORT" = "ws" ]; then
-cat >> start.sh <<'START_EOF'
-      "network": "ws",
-      "wsSettings": { "path": "$XHTTP_PATH" },
-      "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
-START_EOF
-fi
-
-if [ "$TRANSPORT" != "multi" ]; then
-cat >> start.sh <<'START_EOF'
     }
   }],
   "outbounds": [{ "protocol": "freedom", "settings": { "domainStrategy": "UseIPv4" } }]
 }
 JSON_EOF
 }
-START_EOF
-fi
-
-cat >> start.sh <<'START_EOF'
 
 if [ "${1:-}" = "--check" ]; then
     config | ./xray run -test -c stdin:
@@ -263,28 +144,15 @@ chmod 700 start.sh
 # 4. 生成节点链接：打印到屏幕 + 保存到磁盘 link.txt
 # -----------------------------------------------------------------------------
 
-if [ "$TRANSPORT" = "multi" ]; then
-    LINK1="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=xhttp&host=$SITE&path=${XHTTP_PATH//\//%2F}&mode=$XHTTP_MODE#$ACCOUNT-xhttp"
-    LINK2="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=xhttp&host=$SITE&path=${XHTTP2_PATH//\//%2F}&mode=$XHTTP_MODE#$ACCOUNT-xhttp-fast"
-    LINK3="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=ws&host=$SITE&path=${WS_PATH//\//%2F}#$ACCOUNT-ws"
-    printf '%s\n%s\n%s\n' "$LINK1" "$LINK2" "$LINK3" > link.txt
-    LINK="【1】XHTTP：$LINK1
-【2】XHTTP 高并发：$LINK2
-【3】WS：$LINK3"
-elif [ "$TRANSPORT" = "xhttp" ]; then
-    LINK="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=xhttp&host=$SITE&path=${XHTTP_PATH//\//%2F}&mode=$XHTTP_MODE#$ACCOUNT"
-    printf '%s\n' "$LINK" > link.txt
-else
-    LINK="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=ws&host=$SITE&path=${XHTTP_PATH//\//%2F}#$ACCOUNT"
-    printf '%s\n' "$LINK" > link.txt
-fi
+LINK="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=xhttp&host=$SITE&path=${XHTTP_PATH//\//%2F}&mode=$XHTTP_MODE#$ACCOUNT"
+printf '%s\n' "$LINK" > link.txt
 
 chmod 600 link.txt
 
 cat <<EOF
 
 ================================================================================
-✅ 部署完成（传输：$TRANSPORT，Xray $XRAY_VERSION），节点链接如下（已保存到 $INSTALL_DIR/link.txt）：
+✅ 部署完成（XHTTP，Xray $XRAY_VERSION），节点链接如下（已保存到 $INSTALL_DIR/link.txt）：
 
 $LINK
 
