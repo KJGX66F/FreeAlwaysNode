@@ -1,0 +1,8 @@
+# 服务器上生成的文件，永远不要提交
+secrets.env
+link.txt
+config.json
+start.sh
+xray
+*.zip
+*.dgst
