@@ -15,8 +15,9 @@
 #      避免先试 IPv6 拖慢连接；
 #   5. XHTTP packet-up 参数调优（单包上限 2MB、发包间隔 10ms），
 #      效果以真机实测为准，不保证一定更快；
-#   6. 可选 WS 传输（ADX_TRANSPORT=ws）：开销更小，但 alwaysdata 代理
-#      是否支持 WS 升级未经验证，属于实验选项，默认仍是 xhttp。
+#   6. 默认多节点模式：一次安装同时生成 3 条节点（XHTTP / XHTTP 高并发 / WS），
+#      三条同时在线，靠 Xray 的 fallbacks 按路径在一个端口内分发；
+#      客户端全导入，哪条快用哪条。也可用 ADX_TRANSPORT=xhttp|ws 只装单条。
 #
 # 用法（SSH 登录 alwaysdata 后）：
 #   curl -fsSL https://raw.githubusercontent.com/KJGX66F/FreeAlwaysNode/main/install.sh | bash
@@ -27,7 +28,7 @@
 #   ADX_DIR           安装目录，默认 $HOME/xray
 #   ADX_SITE          站点域名，默认 <账号名>.alwaysdata.net
 #   ADX_XRAY_VERSION  Xray 版本，默认 v26.11.9
-#   ADX_TRANSPORT     传输方式 xhttp（默认）或 ws（实验）
+#   ADX_TRANSPORT     传输方式 multi（默认，三条同时在线）或 xhttp / ws（单条）
 #
 # 注意：alwaysdata 免费版官方条款禁止代理和 24/7 常驻程序，账号可能被暂停，
 #       只适合当随时可弃的备用节点。免费账号 120 天不登录后台也会被自动暂停。
@@ -41,12 +42,12 @@ INSTALL_DIR="${ADX_DIR:-$HOME/xray}"
 ACCOUNT="$(id -un)"
 SITE="${ADX_SITE:-$ACCOUNT.alwaysdata.net}"
 XRAY_VERSION="${ADX_XRAY_VERSION:-v26.11.9}"
-TRANSPORT="${ADX_TRANSPORT:-xhttp}"
+TRANSPORT="${ADX_TRANSPORT:-multi}"
 XHTTP_MODE="packet-up"   # alwaysdata 的代理会打断 stream-up / stream-one，只能用 packet-up
 
 case "$TRANSPORT" in
-    xhttp|ws) ;;
-    *) echo "不支持的 ADX_TRANSPORT: $TRANSPORT（只能是 xhttp 或 ws）" >&2; exit 1 ;;
+    xhttp|ws|multi) ;;
+    *) echo "不支持的 ADX_TRANSPORT: $TRANSPORT（只能是 multi、xhttp 或 ws）" >&2; exit 1 ;;
 esac
 
 mkdir -p "$INSTALL_DIR"
@@ -79,6 +80,10 @@ if [ ! -f secrets.env ]; then
     printf 'UUID=%s\nXHTTP_PATH=/%s\n' "$(./xray uuid)" "$(./xray uuid | tr -d -)" > secrets.env
 fi
 
+# 多节点模式需要另外两条路径（缺失才补，已有则复用，保证链接不变）
+grep -q '^XHTTP2_PATH=' secrets.env || printf 'XHTTP2_PATH=/%s\n' "$(./xray uuid | tr -d -)" >> secrets.env
+grep -q '^WS_PATH=' secrets.env || printf 'WS_PATH=/%s\n' "$(./xray uuid | tr -d -)" >> secrets.env
+
 # shellcheck disable=SC1091
 . ./secrets.env
 
@@ -104,8 +109,92 @@ cd "\$(dirname "\$0")"
 
 : "\${UUID:?secrets.env 里缺少 UUID}"
 : "\${XHTTP_PATH:?secrets.env 里缺少 XHTTP_PATH}"
+: "\${XHTTP2_PATH:?secrets.env 里缺少 XHTTP2_PATH}"
+: "\${WS_PATH:?secrets.env 里缺少 WS_PATH}"
 : "\${IP:?IP 未设置：start.sh 只能由 alwaysdata 站点拉起}"
 : "\${PORT:?PORT 未设置：start.sh 只能由 alwaysdata 站点拉起}"
+START_EOF
+
+if [ "$TRANSPORT" = "multi" ]; then
+cat >> start.sh <<'START_EOF'
+
+# 多节点模式：主入站 XHTTP 监听 alwaysdata 分配的端口，
+# WS 与 XHTTP 高并发两个入站监听本机空闲端口，
+# 主入站按路径 fallbacks 分发过去，三条节点同时在线。
+free_port() {
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo $(($PORT + $1))
+}
+P_WS=$(free_port 1)
+P_XH2=$(free_port 2)
+[ "$P_XH2" = "$P_WS" ] && P_XH2=$((P_XH2 + 1))
+
+config() {
+    cat <<JSON_EOF
+{
+  "log": { "loglevel": "warning", "access": "none" },
+  "dns": {
+    "servers": ["https://dns.google/dns-query"],
+    "queryStrategy": "UseIPv4"
+  },
+  "inbounds": [
+    {
+      "listen": "$IP",
+      "port": $PORT,
+      "protocol": "vless",
+      "settings": {
+        "users": [{ "id": "$UUID" }],
+        "decryption": "none",
+        "fallbacks": [
+          { "path": "$WS_PATH", "dest": $P_WS },
+          { "path": "$XHTTP2_PATH", "dest": $P_XH2 }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "$XHTTP_PATH",
+          "mode": "auto",
+          "scMaxEachPostBytes": 2000000,
+          "scMinPostsIntervalMs": 10
+        },
+        "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
+      }
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": $P_WS,
+      "protocol": "vless",
+      "settings": { "users": [{ "id": "$UUID" }], "decryption": "none" },
+      "streamSettings": {
+        "network": "ws",
+        "wsSettings": { "path": "$WS_PATH" },
+        "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
+      }
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": $P_XH2,
+      "protocol": "vless",
+      "settings": { "users": [{ "id": "$UUID" }], "decryption": "none" },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "$XHTTP2_PATH",
+          "mode": "auto",
+          "scMaxEachPostBytes": 4000000,
+          "scMinPostsIntervalMs": 0
+        },
+        "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
+      }
+    }
+  ],
+  "outbounds": [{ "protocol": "freedom", "settings": { "domainStrategy": "UseIPv4" } }]
+}
+JSON_EOF
+}
+START_EOF
+else
+cat >> start.sh <<'START_EOF'
 
 config() {
     cat <<JSON_EOF
@@ -116,12 +205,13 @@ config() {
     "queryStrategy": "UseIPv4"
   },
   "inbounds": [{
-    "listen": "\$IP",
-    "port": \$PORT,
+    "listen": "$IP",
+    "port": $PORT,
     "protocol": "vless",
-    "settings": { "users": [{ "id": "\$UUID" }], "decryption": "none" },
+    "settings": { "users": [{ "id": "$UUID" }], "decryption": "none" },
     "streamSettings": {
 START_EOF
+fi
 
 if [ "$TRANSPORT" = "xhttp" ]; then
 cat >> start.sh <<'START_EOF'
@@ -134,7 +224,7 @@ cat >> start.sh <<'START_EOF'
       },
       "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
 START_EOF
-else
+elif [ "$TRANSPORT" = "ws" ]; then
 cat >> start.sh <<'START_EOF'
       "network": "ws",
       "wsSettings": { "path": "$XHTTP_PATH" },
@@ -142,6 +232,7 @@ cat >> start.sh <<'START_EOF'
 START_EOF
 fi
 
+if [ "$TRANSPORT" != "multi" ]; then
 cat >> start.sh <<'START_EOF'
     }
   }],
@@ -149,6 +240,10 @@ cat >> start.sh <<'START_EOF'
 }
 JSON_EOF
 }
+START_EOF
+fi
+
+cat >> start.sh <<'START_EOF'
 
 if [ "${1:-}" = "--check" ]; then
     config | ./xray run -test -c stdin:
@@ -168,13 +263,22 @@ chmod 700 start.sh
 # 4. 生成节点链接：打印到屏幕 + 保存到磁盘 link.txt
 # -----------------------------------------------------------------------------
 
-if [ "$TRANSPORT" = "xhttp" ]; then
+if [ "$TRANSPORT" = "multi" ]; then
+    LINK1="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=xhttp&host=$SITE&path=${XHTTP_PATH//\//%2F}&mode=$XHTTP_MODE#$ACCOUNT-xhttp"
+    LINK2="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=xhttp&host=$SITE&path=${XHTTP2_PATH//\//%2F}&mode=$XHTTP_MODE#$ACCOUNT-xhttp-fast"
+    LINK3="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=ws&host=$SITE&path=${WS_PATH//\//%2F}#$ACCOUNT-ws"
+    printf '%s\n%s\n%s\n' "$LINK1" "$LINK2" "$LINK3" > link.txt
+    LINK="【1】XHTTP：$LINK1
+【2】XHTTP 高并发：$LINK2
+【3】WS：$LINK3"
+elif [ "$TRANSPORT" = "xhttp" ]; then
     LINK="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=xhttp&host=$SITE&path=${XHTTP_PATH//\//%2F}&mode=$XHTTP_MODE#$ACCOUNT"
+    printf '%s\n' "$LINK" > link.txt
 else
     LINK="vless://$UUID@$SITE:443?encryption=none&security=tls&sni=$SITE&fp=chrome&type=ws&host=$SITE&path=${XHTTP_PATH//\//%2F}#$ACCOUNT"
+    printf '%s\n' "$LINK" > link.txt
 fi
 
-printf '%s\n' "$LINK" > link.txt
 chmod 600 link.txt
 
 cat <<EOF

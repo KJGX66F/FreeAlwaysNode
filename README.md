@@ -23,7 +23,7 @@
 - **链接带 `fp=chrome`**：TLS 指纹伪装；
 - **出站强制 IPv4**：freedom `domainStrategy=UseIPv4` + DNS 走 DoH，避免先试 IPv6 拖慢连接；
 - **XHTTP 参数调优**：单包上限 2MB、发包间隔 10ms（效果以真机实测为准，不保证一定更快）；
-- **可选 WS 传输**：`ADX_TRANSPORT=ws` 开销更小，但 alwaysdata 代理是否支持 WS 升级未经验证，属于实验选项，默认仍是 `xhttp`。
+- **默认多节点模式**：一次安装同时生成 3 条节点（XHTTP / XHTTP 高并发 / WS），三条同时在线——主入站按路径 `fallbacks` 分发到另外两个本机入站，客户端全导入哪条快用哪条。WS 是否能穿过 alwaysdata 代理未经验证，以真机实测为准；只想要单条可用 `ADX_TRANSPORT=xhttp` 或 `ADX_TRANSPORT=ws`。
 
 原版实测参考（作者家网络）：v2rayN 延迟 476ms，出口法国巴黎。优化版的实际效果请以你自己的实测为准。
 
@@ -85,7 +85,7 @@ ssh <账号>@ssh-<账号>.alwaysdata.net 'cat ~/xray/link.txt'
 # 更新 Xray（重跑安装脚本，再去面板重启站点，链接不变）
 curl -fsSL https://raw.githubusercontent.com/KJGX66F/FreeAlwaysNode/main/install.sh | bash
 
-# 试 WS 传输（实验）：重跑脚本时加环境变量，再重启站点；切回 xhttp 就不带参数重跑
+# 只装单条 WS（实验）：重跑脚本时加环境变量，再重启站点；切回多节点就不带参数重跑
 ADX_TRANSPORT=ws bash ~/install.sh
 
 # 换新链接（链接泄露时）：删掉密钥后重跑安装，再重启站点
